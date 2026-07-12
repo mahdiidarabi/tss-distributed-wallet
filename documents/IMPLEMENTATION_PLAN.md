@@ -46,13 +46,62 @@ tss-lib `threshold t = m − 1`. **Keygen needs all `n` parties; signing needs a
 | Deployment | Single VPS via **docker-compose** now; transport abstracted for multi-VPS |
 | Seed / recovery | Each party has its **own** mnemonic per wallet. `x = Σ uᵢ`; recovery = all `n` mnemonics + child index + wallet config |
 | Words at rest | **Never stored.** Only the mnemonic **public key** persists. Feed & shares stored encrypted. |
+| Words delivery | **Direct to the owning party only.** Each party enters its own words on its own admin panel; words are **never** relayed through the coordinator. Setup splits into fan-out (wallet + empty mnemonic model, no words) then local (register words, generate children, per party). See §7. |
 | Backend | **Gin** + **GORM** (Postgres) |
-| Admin panel | **GoAdmin** on any coordinator-enabled node |
+| Admin panel | **On every node** (basic-auth). Local secret-management actions always; orchestration (wallet / mnemonic-model fan-out) only when `COORDINATOR_ENABLED`. Minimal `html/template` UI (not GoAdmin). See §10. |
 | Transport | **Plain HTTP + shared bearer token** (abstracted for mTLS later) |
 | Sign I/O | **Pre-hashed digest in → raw signature out** (`(r,s)` ECDSA, 64-byte EdDSA) |
 | Key shares | **Persisted, encrypted** per party (AES-256-GCM) |
 | Resharing | **Out of scope for v1** |
 | Displayed address | **Compressed public-key hex** (+ curve) |
+| Code style | **Optimize for a junior Go developer reading it, not for performance or DRY-ness.** See §2.1. |
+
+---
+
+### 2.1 Code style: readability over cleverness
+
+The person maintaining this code is **not a senior Go developer**. Every
+implementer (human or AI) must write code a junior developer can read
+top-to-bottom and understand without prior Go-idiom knowledge — **even if
+that costs runtime efficiency or produces duplicate code.** When in doubt,
+pick the boring, explicit, verbose option.
+
+Concretely:
+
+- **Prefer duplication over abstraction.** Three similar functions that
+  are each easy to read beat one generic/parameterized helper that's hard
+  to trace. Don't introduce a shared helper, interface, or generic
+  (`[T any]`) until the same logic has already been duplicated 3+ times
+  *and* the duplication itself is causing real bugs.
+- **No `switch` with boolean cases** (`switch { case err != nil: ... }`).
+  Use plain `if` / `else if` / `else` chains instead — a junior coming
+  from any other language can read `if`, but a conditionless `switch`
+  reads like a different construct.
+- **No GORM struct-based `Where(SomeModel{Field: x})` queries.** Always
+  write the explicit SQL fragment: `Where("column = ?", x)`. Struct-based
+  queries silently drop zero-valued fields (an `int` `0`, an empty
+  string) from the condition, which is exactly the kind of invisible
+  "magic" this project avoids — it already caused one real bug (see
+  `documents/IMPLEMENTED.md`, the `PartyIndex` GORM autoIncrement issue).
+- **Name every request/response shape.** Don't inline anonymous
+  `struct { ... }` literals for JSON bodies inside a function — define a
+  small named type next to the handler, even if it's used once. A named
+  type is greppable and self-documenting; an anonymous one isn't.
+- **Comment the *mechanism*, not just the intent, wherever a Go idiom
+  isn't obvious to someone new to the language** — pointer receivers vs.
+  value receivers, why a method is never called explicitly (GORM's
+  `BeforeCreate` hooks), what `go someFunc()` actually does, what
+  `defer` guarantees, why an interface is implemented implicitly
+  (`sql.Scanner`/`driver.Valuer`). A comment explaining "GORM calls this
+  automatically before every `Create`, you won't find a direct call to
+  it" is worth its weight even though it doesn't describe *what* the code
+  does.
+- **Small, single-purpose functions over dense one-liners** — even if it
+  means a few extra lines and a few extra local variables that only get
+  used once.
+- This rule **outranks "premature abstraction" advice from generic Go
+  style guides** for this project specifically. Don't reach for
+  `generics`, functional options, reflection, or clever composition here.
 
 ---
 
@@ -288,14 +337,28 @@ so keygen never re-needs words.
 
 ## 7. Where words flow (security note)
 
-Words are supplied for exactly two actions, then discarded (never persisted):
-**register mnemonic** (store pubkey) and **generate children/feed** (store
-encrypted `u`). Because each party has a **different** mnemonic, both are
-**per-party**. Delivery (see [§15](#15-open-items-to-confirm)):
-- **(Default) via coordinator admin:** operator pastes each party's words; the
-  coordinator **relays** them to that party and keeps nothing (memory only).
-- **(Hardened) direct to each party:** operator hits each party's own endpoint;
-  no node but the owner ever sees its words.
+**Words never leave the party that owns them, and never pass through the
+coordinator.** This is a hard rule.
+
+Setup is split into a **fan-out phase** (no words) and a **local phase**
+(words, per party):
+
+1. **Fan-out (coordinator → all parties), no words.** The coordinator creates
+   the *wallet* and the *mnemonic model* (`{name, scheme}` only) on every
+   party. A "mnemonic model" is an empty slot: it has a name and a scheme but
+   **no words and no public key yet**.
+2. **Local (each party, on its own admin panel), words.** The operator of each
+   party pastes **that party's own** words into **that party's own** admin
+   panel. Two local actions consume words, then discard them (never persisted):
+   - **Register words:** validate the mnemonic, compute its master public key,
+     and store *only that public key* into the party's own mnemonic-model row.
+     Fully independent — needs no coordinator and no other party.
+   - **Generate children/feed:** re-supply the same words, derive `u_i` for a
+     range of child indices, store them **encrypted**.
+
+Because each party has a **different** mnemonic and enters it on its **own**
+node, no node but the owner ever sees, relays, or stores another party's words.
+The coordinator-relayed delivery that earlier drafts allowed is **removed**.
 
 All other operations (keygen, signing) need **no words**.
 
@@ -329,14 +392,24 @@ otherwise). JSON.
 ### 9.1 Party role — served by every node (`:9000`)
 
 ```
-POST /wallets                          // coordinator provisions a wallet config
+POST /wallets                          // coordinator provisions a wallet config (fan-out target)
   req: { name, scheme, min_signers, total_parties, self_index, peers:[{index,base_url}] }
 
-POST /wallets/:wallet/mnemonics        // register mnemonic (words transient)
-  req: { name, scheme, mnemonic }  -> res: { master_pubkey }
+POST /wallets/:wallet/mnemonics        // create an EMPTY mnemonic model (fan-out target, NO words)
+  req: { name, scheme }  -> res: { name, scheme, registered:false }
+  note: creates the slot only; master_pubkey stays empty until words are
+        registered locally (below). Idempotent.
 
-POST /wallets/:wallet/mnemonics/:mnemonic/children     // generate feed
+POST /wallets/:wallet/mnemonics/:mnemonic/register     // register words — LOCAL, never relayed
+  req: { mnemonic }  -> res: { master_pubkey }
+  note: validates the mnemonic, computes+stores ONLY its public key into this
+        party's own model row. Not called by the coordinator. Words discarded
+        after use. Re-registering different words for the same model -> 409.
+
+POST /wallets/:wallet/mnemonics/:mnemonic/children     // generate feed — LOCAL, never relayed
   req: { mnemonic, from_index, count } -> res: { children:[{index,pubkey}] }
+  note: requires the model to be registered first (words must match the stored
+        pubkey). Not called by the coordinator.
 
 # ---- Keygen: PHASE 1 (prepare) ----  see §11.1
 POST /sessions/keygen/prepare
@@ -373,35 +446,62 @@ POST /internal/report                  // party -> coordinator: keygen/sign resu
 GET  /health
 ```
 
-### 9.2 Coordinator role — served by coordinator-enabled nodes (`:8080`)
+### 9.2 Admin server — served by EVERY node (`:8080`)
+
+The `:8080` admin server runs on **every** node (see §10). Its routes fall into
+two groups. **Orchestration** routes fan out to peers and exist only when
+`COORDINATOR_ENABLED=true`. **Local** routes act only on this node's own DB and
+secrets and exist on every node. Both groups sit behind the admin basic-auth.
 
 ```
-GET  /admin/...                        // GoAdmin (§10)
+# ---- Orchestration (coordinator-enabled nodes only) — fan out, NO words ----
 POST /api/wallets                      { name, scheme, min_signers, total_parties }
                                        -> fan-out POST /wallets to all peers
-POST /api/wallets/:w/mnemonics         { name, entries:[{party_index, mnemonic}] }
-POST /api/wallets/:w/mnemonics/:m/children  { from_index, count, entries:[{party_index, mnemonic}] }
-POST /api/accounts                     { wallet, mnemonic, child_index }  // keygen (§11.1)
-GET  /api/accounts/:id
-POST /api/accounts/:id/sign            { digest_hex } -> { r, s } | { signature }
-POST /api/recover                      { wallet, mnemonic, child_index, entries:[{party_index, mnemonic}] }
-                                       -> { private_key_hex, pubkey_hex, matches_account }  // super-admin
+POST /api/wallets/:w/mnemonics         { name }   // scheme taken from the wallet
+                                       -> fan-out POST /wallets/:w/mnemonics (empty model) to all peers
+# /api/accounts, /api/accounts/:id/sign, /api/recover -> later milestones (§11, §12)
+
+# ---- Local (every node) — words stay here, called in-process ----
+POST /admin/wallets/:w/mnemonics/:m/register   { mnemonic }   // this node's own words
+POST /admin/wallets/:w/mnemonics/:m/children   { from_index, count, mnemonic }
+GET  /admin/...                        // web UI (§10)
 ```
 
-The coordinator addresses peers **via the peer registry**. If a coordinator lacks
-a public detail (e.g. another party's mnemonic pubkey) it can `GET` it from that
-peer; keygen/sign never require it.
+**No word relay exists.** The coordinator only ever sends `{name, scheme}` for a
+mnemonic model; it never sends, receives, or stores words. Each party's public
+key stays on that party; the coordinator has no cross-party pubkey view in the
+MVP (a read-only "who has registered" overview that GETs public keys — never
+words — is a possible later addition).
 
 ---
 
-## 10. Admin panel (GoAdmin)
+## 10. Admin panel
 
-Mounted at `/admin` on coordinator-enabled nodes. CRUD over registry tables +
-action pages: **Peers** (view registry/health), **Wallets** (define `m-of-n`),
-**Mnemonics** (register, words-per-party), **Children/feed** (generate N),
-**Accounts** (create → keygen; list Y + status), **Sign** (account + 32-byte
-digest → `(r,s)`), **Recover** (super-admin: words-per-party → key), **Jobs**
-(audit). GoAdmin's built-in auth/RBAC; strong env password; gate Recover.
+Mounted at `/admin` on **every** node (basic-auth, `ADMIN_USER`/`ADMIN_PASS`).
+The panel a given node shows depends on its role:
+
+- **Local actions (every node).** The operator of *this* node manages *this*
+  node's own secrets: **register my words** (one box — this party's own
+  mnemonic; populates this node's master public key) and **generate my
+  children** (this party's feed). These are the only two word-handling screens,
+  and they only ever touch the local DB.
+- **Orchestration actions (coordinator-enabled nodes only).** **Wallets**
+  (create → fan out `m-of-n`) and **Mnemonic models** (create an empty
+  `{name, scheme}` slot → fan out). No words here — the coordinator never sees
+  them.
+
+So the "master" node's panel shows both groups; a party-only node's panel shows
+just the local group. Every node still lists the wallets and mnemonic models it
+holds (delivered by fan-out) so its operator knows what to register against.
+
+> Note: the plan originally named **GoAdmin** as the framework. The MVP uses a
+> minimal built-in `html/template` UI instead — GoAdmin's auto-CRUD doesn't fit
+> these action pages (words are transient inputs, never table columns) and it's
+> a heavy dependency. The route/behavior contract above is what matters;
+> swapping in GoAdmin later is possible without changing it.
+
+Later action pages (once the TSS runtime exists): **Accounts** (create →
+keygen), **Sign**, **Recover**, **Jobs** (audit).
 
 ---
 
@@ -520,8 +620,9 @@ image**, differing only by env:
 ```
 SELF_INDEX, DB_DSN, PARTY_ENC_KEY, INTERNAL_TOKEN,
 PEERS=0@http://node0:9000,1@http://node1:9000,2@http://node2:9000,
-COORDINATOR_ENABLED (true on ≥1 node), ADMIN_USER/PASS,
-LISTEN_PARTY=:9000, LISTEN_COORD=:8080 (published only where coord enabled)
+COORDINATOR_ENABLED (true on the master node(s) only; gates orchestration),
+ADMIN_USER/PASS (required on EVERY node — every node runs an admin panel),
+LISTEN_PARTY=:9000, LISTEN_COORD=:8080 (admin server, runs on every node)
 ```
 Production VPS: coordinator behind a TLS reverse proxy; party ports internal.
 Keep `PARTY_ENC_KEY` out of images (host/Docker secret); rotate `INTERNAL_TOKEN`.
@@ -540,8 +641,10 @@ registry. Multi-VPS later: public URLs + mTLS `http.Client`, registry-only chang
    registry + `/health`, GORM/migrations, compose booting 3 nodes + postgres.
 2. **Crypto core** — mnemonic/derive/deriveu/recover/secretbox; golden tests
    (fixed mnemonic → fixed `u`, child pubkey, `Σ u_i` → known key). *Highest risk.*
-3. **Party role: wallets + mnemonics + feed** — endpoints, pubkey-only mnemonics,
-   encrypted feed, words never persisted, integrity check.
+3. **Party role: wallets + mnemonics + feed** — fan-out wallet + empty
+   mnemonic-model creation; **local** word registration (pubkey-only) and feed
+   generation on each party's own admin panel; words never persisted or relayed;
+   integrity check.
 4. **TSS runtime + transport** — party wrapper, peer-registry routing,
    `/tss/message`; prove local `n`-party ECDSA keygen with deterministic `u`.
 5. **Sessions + coordinator (keygen)** — `sessions` table + state machine
@@ -563,13 +666,18 @@ registry. Multi-VPS later: public URLs + mTLS `http.Client`, registry-only chang
 
 Defaults in **bold**.
 
-1. **Coordinator enablement:** **enable coordinator on all nodes** (fully
-   symmetric, operator can drive any) vs. one designated. Any-node keygen/sign
-   works regardless; this only affects where the admin panel lives.
+1. **Coordinator enablement:** RESOLVED — the admin panel now runs on **every**
+   node regardless of coordinator role (§10). `COORDINATOR_ENABLED` only gates
+   the orchestration (fan-out) actions, not whether an admin panel exists. The
+   demo `docker-compose` designates node0 as the coordinator/master and
+   node1/node2 as party-only.
 2. **Registry consistency:** MVP = the coordinating node is the write source for
    registry rows; peers store what they receive. Fine for MVP, or need active
    cross-node sync of public metadata now?
-3. **Words delivery** (§7): **coordinator-relayed** vs. direct-to-party.
+3. **Words delivery** (§7): RESOLVED — **direct-to-party only**. Words are never
+   relayed through the coordinator; each party registers its own words on its
+   own admin panel. (This is the whole point of splitting mnemonic-model
+   creation, which fans out, from word registration, which is local.)
 4. **Feed storage:** store derived **`u`** (keygen input) vs. also raw child priv.
 5. **Signer selection:** **lowest `m` healthy indices**; failover policy?
 6. **EdDSA path** default `m/44'/501'/i'`; confirm if a chain path is required.

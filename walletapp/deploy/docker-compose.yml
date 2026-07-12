@@ -26,6 +26,9 @@ services:
       PEERS: 0@http://node0:9000,1@http://node1:9000,2@http://node2:9000
       INTERNAL_TOKEN: ${INTERNAL_TOKEN:?INTERNAL_TOKEN is required}
       PARTY_ENC_KEY: ${PARTY_ENC_KEY_0:?PARTY_ENC_KEY_0 is required}
+      # node0 is the "master": the only node with orchestration (create
+      # wallet / mnemonic model, fanned out to all parties). Every node,
+      # including this one, still runs its own admin panel for local actions.
       COORDINATOR_ENABLED: "true"
       ADMIN_USER: ${ADMIN_USER:-admin}
       ADMIN_PASS: ${ADMIN_PASS:?ADMIN_PASS is required}
@@ -48,7 +51,9 @@ services:
       PEERS: 0@http://node0:9000,1@http://node1:9000,2@http://node2:9000
       INTERNAL_TOKEN: ${INTERNAL_TOKEN:?INTERNAL_TOKEN is required}
       PARTY_ENC_KEY: ${PARTY_ENC_KEY_1:?PARTY_ENC_KEY_1 is required}
-      COORDINATOR_ENABLED: "true"
+      # party-only: no orchestration, but still runs its own admin panel so
+      # this node's operator can register its own words / generate children.
+      COORDINATOR_ENABLED: "false"
       ADMIN_USER: ${ADMIN_USER:-admin}
       ADMIN_PASS: ${ADMIN_PASS:?ADMIN_PASS is required}
       LISTEN_PARTY: ":9000"
@@ -70,7 +75,8 @@ services:
       PEERS: 0@http://node0:9000,1@http://node1:9000,2@http://node2:9000
       INTERNAL_TOKEN: ${INTERNAL_TOKEN:?INTERNAL_TOKEN is required}
       PARTY_ENC_KEY: ${PARTY_ENC_KEY_2:?PARTY_ENC_KEY_2 is required}
-      COORDINATOR_ENABLED: "true"
+      # party-only (see node1's comment).
+      COORDINATOR_ENABLED: "false"
       ADMIN_USER: ${ADMIN_USER:-admin}
       ADMIN_PASS: ${ADMIN_PASS:?ADMIN_PASS is required}
       LISTEN_PARTY: ":9000"

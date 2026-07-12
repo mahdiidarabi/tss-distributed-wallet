@@ -8,6 +8,7 @@ import (
 	"os"
 	"strconv"
 
+	"github.com/mahdiidarabi/tss-wallet/internal/crypto"
 	"github.com/mahdiidarabi/tss-wallet/internal/peers"
 )
 
@@ -18,7 +19,8 @@ type Config struct {
 	Peers     []peers.Peer
 
 	InternalToken string
-	PartyEncKey   string
+	PartyEncKey   string // raw base64, as configured
+	EncKey        []byte // decoded, validated 32-byte AES-256 key
 
 	DBDSN string
 
@@ -32,6 +34,14 @@ type Config struct {
 
 // Load reads and validates the environment. It fails closed: any missing
 // required variable is an error rather than a silently-wrong default.
+//
+// This function (and almost every other function in this codebase) returns
+// two values: the thing you actually wanted, and an error. This is the
+// standard Go way of reporting failure — there are no exceptions/try-catch
+// in Go. The convention, followed everywhere here, is: check `if err !=
+// nil` immediately after every call that can fail, and return early (with
+// a zero/nil first value) if it's non-nil. The first value is only
+// meaningful when err is nil.
 func Load() (*Config, error) {
 	selfIndex, err := requireInt("SELF_INDEX")
 	if err != nil {
@@ -59,6 +69,10 @@ func Load() (*Config, error) {
 	if err != nil {
 		return nil, err
 	}
+	encKey, err := crypto.DecodeEncKey(partyEncKey)
+	if err != nil {
+		return nil, err
+	}
 
 	dbDSN, err := requireEnv("DB_DSN")
 	if err != nil {
@@ -72,6 +86,7 @@ func Load() (*Config, error) {
 		Peers:              parsedPeers,
 		InternalToken:      internalToken,
 		PartyEncKey:        partyEncKey,
+		EncKey:             encKey,
 		DBDSN:              dbDSN,
 		CoordinatorEnabled: coordinatorEnabled,
 		AdminUser:          getEnv("ADMIN_USER", "admin"),
@@ -80,8 +95,10 @@ func Load() (*Config, error) {
 		ListenCoord:        getEnv("LISTEN_COORD", ":8080"),
 	}
 
-	if cfg.CoordinatorEnabled && cfg.AdminPass == "" {
-		return nil, fmt.Errorf("ADMIN_PASS is required when COORDINATOR_ENABLED=true")
+	// Every node runs the admin web panel (§10), so admin credentials are
+	// always required — not just on coordinator nodes.
+	if cfg.AdminPass == "" {
+		return nil, fmt.Errorf("ADMIN_PASS is required (every node runs the admin panel)")
 	}
 
 	return cfg, nil

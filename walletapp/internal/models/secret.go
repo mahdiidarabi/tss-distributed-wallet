@@ -16,6 +16,18 @@ type MyMnemonic struct {
 	MasterPubkey string // integrity anchor
 }
 
+// IsRegistered reports whether this node's operator has registered the
+// actual words for this mnemonic model yet. A model starts life empty
+// (created by the coordinator's fan-out); MasterPubkey stays "" until the
+// owning party runs RegisterWords locally. Used by the admin templates to
+// show "registered" vs "not registered" and which action to offer.
+func (m MyMnemonic) IsRegistered() bool {
+	return m.MasterPubkey != ""
+}
+
+// BeforeCreate fills in a random ID before insert. GORM calls this
+// automatically for every model that has one of these methods — see the
+// long explanation on assignUUID in uuid.go.
 func (m *MyMnemonic) BeforeCreate(tx *gorm.DB) error {
 	return assignUUID(&m.ID)
 }
@@ -30,6 +42,7 @@ type ChildKey struct {
 	EncU         []byte // AES-256-GCM(big-endian u_i)
 }
 
+// BeforeCreate: see the comment on MyMnemonic's BeforeCreate above.
 func (c *ChildKey) BeforeCreate(tx *gorm.DB) error {
 	return assignUUID(&c.ID)
 }
@@ -47,6 +60,7 @@ type KeyShare struct {
 	EncSaveData  []byte // AES-256-GCM(json(LocalPartySaveData))
 }
 
+// BeforeCreate: see the comment on MyMnemonic's BeforeCreate above.
 func (k *KeyShare) BeforeCreate(tx *gorm.DB) error {
 	return assignUUID(&k.ID)
 }
@@ -59,12 +73,18 @@ type PreParams struct {
 	CreatedAt    time.Time
 }
 
+// BeforeCreate: see the comment on MyMnemonic's BeforeCreate above.
 func (p *PreParams) BeforeCreate(tx *gorm.DB) error {
 	return assignUUID(&p.ID)
 }
 
 // Session is the local half of the two-phase coordination state machine
 // (prepare/propose -> confirm -> commit -> result). See §11.
+//
+// Unlike every other model in this file, Session has no BeforeCreate
+// method, and that's intentional, not an oversight: its ID is always the
+// session_id the coordinator already generated and sent us, never one we
+// make up ourselves.
 type Session struct {
 	ID           string `gorm:"type:uuid;primaryKey"` // session_id, coordinator-assigned
 	Type         string // "keygen" | "sign"
@@ -85,8 +105,8 @@ type Session struct {
 }
 
 // SecretTables lists every secret model, for AutoMigrate.
-func SecretTables() []interface{} {
-	return []interface{}{
+func SecretTables() []any {
+	return []any{
 		&MyMnemonic{},
 		&ChildKey{},
 		&KeyShare{},

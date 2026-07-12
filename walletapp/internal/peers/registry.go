@@ -9,10 +9,12 @@ import (
 	"strings"
 )
 
-// Peer is one party in the registry: its index and where to reach it.
+// Peer is one party in the registry: its index and where to reach it. The
+// json tags match the wire format used in POST /wallets requests
+// (IMPLEMENTATION_PLAN.md §9.1: peers:[{index,base_url}]).
 type Peer struct {
-	Index   int
-	BaseURL string
+	Index   int    `json:"index"`
+	BaseURL string `json:"base_url"`
 }
 
 // ParsePeers parses the PEERS env var, e.g.

@@ -7,8 +7,10 @@ import (
 	"fmt"
 
 	"github.com/mahdiidarabi/tss-wallet/internal/models"
+	"github.com/mahdiidarabi/tss-wallet/internal/peers"
 	"gorm.io/driver/postgres"
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 	"gorm.io/gorm/logger"
 )
 
@@ -29,6 +31,24 @@ func AutoMigrate(db *gorm.DB) error {
 	tables := append(models.RegistryTables(), models.SecretTables()...)
 	if err := db.AutoMigrate(tables...); err != nil {
 		return fmt.Errorf("migrating: %w", err)
+	}
+	return nil
+}
+
+// SeedPeers upserts the configured peer registry into the peers table, so
+// it's visible for admin/display (IMPLEMENTATION_PLAN.md §6.1) without
+// waiting for a wallet to be created. Safe to run on every boot.
+func SeedPeers(db *gorm.DB, ps []peers.Peer) error {
+	rows := make([]models.Peer, 0, len(ps))
+	for _, p := range ps {
+		rows = append(rows, models.Peer{PartyIndex: p.Index, BaseURL: p.BaseURL})
+	}
+	err := db.Clauses(clause.OnConflict{
+		Columns:   []clause.Column{{Name: "party_index"}},
+		DoUpdates: clause.AssignmentColumns([]string{"base_url"}),
+	}).Create(&rows).Error
+	if err != nil {
+		return fmt.Errorf("seeding peers: %w", err)
 	}
 	return nil
 }
